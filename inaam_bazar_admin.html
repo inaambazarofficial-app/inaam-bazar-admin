@@ -159,6 +159,7 @@
     <button class="tab-btn" id="tabBtn-notifications" onclick="switchTab('notifications')">🔔 Notifications</button>
     <button class="tab-btn" id="tabBtn-settings" onclick="switchTab('settings')">⚙️ Settings</button>
     <button class="tab-btn" id="tabBtn-audit" onclick="switchTab('audit')">📝 Audit</button>
+    <button class="tab-btn" id="tabBtn-team" onclick="switchTab('team')" style="display:none;">👥 Team</button>
   </div>
 
   <div class="content">
@@ -513,6 +514,20 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
     </div>
 
     <!-- ═══════════════════════ TAB: SETTINGS ═════════════════════════ -->
+    <!-- ═══════════════════════ TAB: TEAM (owner only) ═══════════════ -->
+    <div class="tab-panel" id="tab-team">
+      <div style="background:#16213E;border:1px solid rgba(240,165,0,0.4);border-radius:12px;padding:16px;margin-bottom:24px;">
+        <div style="font-size:15px;font-weight:bold;color:#F0A500;margin-bottom:4px;">👥 Team</div>
+        <div style="font-size:12px;color:#9E9E9E;margin-bottom:12px;">Sirf aap (owner) yeh tab dekh sakte hain. Team member apni Gmail se login karta hai. Jo switch OFF ho, us kaam par usay sirf "Denied" dikhta hai.</div>
+        <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
+          <input class="form-input" id="teamNewEmail" placeholder="member ki Gmail (e.g. name@gmail.com)" style="flex:1;min-width:220px;">
+          <button class="btn btn-confirm" onclick="addTeamMember()">➕ Add Member</button>
+        </div>
+        <div id="teamList"><div class="loading">Loading...</div></div>
+        <div style="font-size:11px;color:#9E9E9E;margin-top:12px;">Hamesha sirf owner: tickets badalna, ban, referral rescue, phone unlock, Settings (Happy Hour, game switches, testers, Minimum Build), leaderboard, aur yeh Team tab.</div>
+      </div>
+    </div>
+
     <div class="tab-panel" id="tab-audit">
       <div style="background:#16213E;border:1px solid rgba(240,165,0,0.4);border-radius:12px;padding:16px;margin-bottom:24px;">
         <div style="font-size:15px;font-weight:bold;color:#F0A500;margin-bottom:4px;">📝 Audit Log</div>
@@ -533,6 +548,9 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
             <option value="game_toggled">🎮 Game Switch</option>
             <option value="draw_deleted">🗑️ Draw Delete</option>
             <option value="leaderboard_reset">🏆 Leaderboard Reset</option>
+            <option value="team_member_added">👥 Team Member Add</option>
+            <option value="team_permission_changed">👥 Team Switch</option>
+            <option value="team_member_removed">👥 Team Member Remove</option>
           </select>
           <button class="btn btn-entries" onclick="loadAuditLog()">🔄 Refresh</button>
         </div>
@@ -946,35 +964,63 @@ function switchTab(tabName) {
   // These lists load only when their tab is opened (saves Firestore reads)
   if (tabName === 'notifications') loadNotifHistory();
   if (tabName === 'audit') loadAuditLog();
+  if (tabName === 'team') loadTeam();
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
+// Who is logged in: the owner (ADMIN_EMAIL) or a team member whose
+// team/{gmail} entry is switched ON. Everyone else only sees "Denied".
+let IS_OWNER = false;
+let teamWatchUnsub = null;
+
 function signInWithGoogle() {
+  document.getElementById('loginError').style.display = 'none';
   const provider = new firebase.auth.GoogleAuthProvider();
-  provider.setCustomParameters({ login_hint: ADMIN_EMAIL });
-  auth.signInWithPopup(provider).then(result => {
-    if (result.user.email !== ADMIN_EMAIL || !result.user.emailVerified) {
-      auth.signOut();
-      document.getElementById('loginError').style.display = 'block';
-    }
-  }).catch(err => {
+  provider.setCustomParameters({ prompt: 'select_account' });
+  auth.signInWithPopup(provider).catch(err => {
     document.getElementById('loginError').style.display = 'block';
     document.getElementById('loginError').textContent = '❌ Login failed: ' + err.message;
   });
 }
 function signOut() { auth.signOut(); }
 
-auth.onAuthStateChanged(user => {
-  if (user && user.email === ADMIN_EMAIL && user.emailVerified) {
-    document.getElementById('loginScreen').style.display = 'none';
-    document.getElementById('mainApp').style.display = 'block';
-    document.getElementById('adminEmail').textContent = user.email;
-    loadDashboard();
-    syncServerClock();
-  } else {
-    document.getElementById('loginScreen').style.display = 'flex';
-    document.getElementById('mainApp').style.display = 'none';
-  }
+function showLoginScreen(message) {
+  document.getElementById('loginScreen').style.display = 'flex';
+  document.getElementById('mainApp').style.display = 'none';
+  const err = document.getElementById('loginError');
+  if (message) { err.textContent = message; err.style.display = 'block'; }
+}
+function denyAccess() {
+  if (teamWatchUnsub) { teamWatchUnsub(); teamWatchUnsub = null; }
+  showLoginScreen('Denied');
+  auth.signOut();
+}
+function enterPanel(user) {
+  document.getElementById('loginScreen').style.display = 'none';
+  document.getElementById('mainApp').style.display = 'block';
+  document.getElementById('adminEmail').textContent = user.email;
+  document.getElementById('tabBtn-team').style.display = IS_OWNER ? '' : 'none';
+  loadDashboard();
+  syncServerClock();
+}
+
+auth.onAuthStateChanged(async user => {
+  if (teamWatchUnsub) { teamWatchUnsub(); teamWatchUnsub = null; }
+  IS_OWNER = false;
+  if (!user) { showLoginScreen(); return; }
+  if (!user.emailVerified) { denyAccess(); return; }
+  if (user.email === ADMIN_EMAIL) { IS_OWNER = true; enterPanel(user); return; }
+  // Team member: allowed only while the owner keeps his access switch ON
+  const teamRef = db.collection('team').doc(String(user.email).toLowerCase());
+  try {
+    const snap = await teamRef.get();
+    if (!snap.exists || (snap.data() || {}).active !== true) { denyAccess(); return; }
+  } catch (e) { denyAccess(); return; }
+  enterPanel(user);
+  // If the owner switches him OFF (or removes him) while the panel is open
+  teamWatchUnsub = teamRef.onSnapshot(s => {
+    if (!s.exists || (s.data() || {}).active !== true) denyAccess();
+  }, () => denyAccess());
 });
 
 // ── Weekly Leaderboard ──────────────────────────────────────────────────────
@@ -3552,6 +3598,9 @@ const AUDIT_LABELS = {
   leaderboard_reset: '🏆 Leaderboard Reset',
   phone_unlocked: '🔓 Phone Unlock',
   min_build_changed: '⬆️ Minimum Build',
+  team_member_added: '👥 Team Member Add',
+  team_permission_changed: '👥 Team Switch',
+  team_member_removed: '👥 Team Member Remove',
 };
 let auditCache = [];
 
@@ -3610,6 +3659,7 @@ function renderAuditLog() {
           <div class="entry-detail" style="white-space:nowrap;">${when}</div>
         </div>
         <div class="entry-detail" style="margin-top:4px;word-break:break-all;">${details || '-'}</div>
+        ${r.adminEmail ? `<div class="entry-detail" style="margin-top:2px;font-size:11px;color:#9E9E9E;">👤 ${escHtml(r.adminEmail)}</div>` : ''}
       </div>`;
   }).join('');
 }
@@ -4232,7 +4282,7 @@ function renderClaimPending(docs) {
     d.winnerClaimDeadline && d.winnerClaimDeadline.seconds * 1000 > nowMs)
     .sort((a, b) => a.d.winnerClaimDeadline.seconds - b.d.winnerClaimDeadline.seconds);
   document.getElementById('claimPendingCount').textContent = pending.length;
-  autoClaimReminders(pending); // B: 24h / 6h reminders, sent by themselves
+  if (IS_OWNER) autoClaimReminders(pending); // B: 24h / 6h reminders, sent by themselves (owner's panel only)
   if (pending.length === 0) {
     el.innerHTML = '<div class="loading" style="padding:16px;">✅ Koi claim pending nahi</div>';
     return;
@@ -4389,7 +4439,99 @@ async function removeTester(uid) {
 }
 
 function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+// ── Team (owner only) ────────────────────────────────────────────────────────
+const TEAM_PERMS = [
+  { key: 'edit', label: '✏️ Edit (draws, claims, proofs, content)' },
+  { key: 'delete', label: '🗑️ Delete' },
+  { key: 'live', label: '🎥 Live Draw + Winner Chuno' },
+  { key: 'notify', label: '🔔 Notifications bhejna' },
+];
+
+function teamSwitchHtml(email, key, on) {
+  return `<button class="btn" data-email="${escHtml(email)}" onclick="setTeamPerm(this.dataset.email,'${key}',${on ? 'false' : 'true'})"
+    style="padding:6px 14px;font-size:12px;min-width:64px;background:${on ? '#27AE60' : 'rgba(231,76,60,0.15)'};color:${on ? 'white' : '#E74C3C'};border:1px solid ${on ? '#27AE60' : 'rgba(231,76,60,0.4)'};">${on ? 'ON' : 'OFF'}</button>`;
+}
+
+async function loadTeam() {
+  if (!IS_OWNER) return;
+  const box = document.getElementById('teamList');
+  try {
+    const snap = await db.collection('team').get();
+    if (snap.empty) { box.innerHTML = '<div class="loading">Abhi koi team member nahi.</div>'; return; }
+    box.innerHTML = snap.docs.map(doc => {
+      const d = doc.data() || {};
+      const email = doc.id;
+      const rows = TEAM_PERMS.map(p => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-top:1px solid rgba(255,255,255,0.06);">
+          <span style="font-size:13px;">${p.label}</span>${teamSwitchHtml(email, p.key, d[p.key] === true)}
+        </div>`).join('');
+      return `
+        <div style="background:#1A1A2E;border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:12px;margin-bottom:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
+            <div style="font-weight:bold;word-break:break-all;">${escHtml(email)}</div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:#9E9E9E;">Access</span>${teamSwitchHtml(email, 'active', d.active === true)}
+            </div>
+          </div>
+          ${rows}
+          <div style="text-align:right;margin-top:8px;">
+            <button class="btn btn-delete" style="padding:6px 12px;font-size:12px;" data-email="${escHtml(email)}" onclick="removeTeamMember(this.dataset.email)">Remove member</button>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (e) {
+    box.innerHTML = '<div class="loading">Error: ' + escHtml(e.message) + '</div>';
+  }
+}
+
+async function addTeamMember() {
+  if (!IS_OWNER) return;
+  const input = document.getElementById('teamNewEmail');
+  const email = input.value.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('❌ Sahi Gmail likho', true); return; }
+  if (email === ADMIN_EMAIL) { showToast('❌ Yeh owner ki email hai', true); return; }
+  try {
+    const ref = db.collection('team').doc(email);
+    if ((await ref.get()).exists) { showToast('ℹ️ Yeh member pehle se list mein hai', true); return; }
+    // Starts with access ON but every action switch OFF — you choose what to allow
+    await ref.set({ active: true, edit: false, delete: false, live: false, notify: false,
+      addedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    logAudit('team_member_added', { email });
+    input.value = '';
+    showToast('✅ Member add ho gaya — ab uske switches ON karein', false);
+    loadTeam();
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+async function setTeamPerm(email, key, value) {
+  if (!IS_OWNER) return;
+  if (key !== 'active' && !TEAM_PERMS.some(p => p.key === key)) return;
+  try {
+    await db.collection('team').doc(email).update({
+      [key]: value === true,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    });
+    logAudit('team_permission_changed', { email, permission: key, on: value === true });
+    loadTeam();
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+async function removeTeamMember(email) {
+  if (!IS_OWNER) return;
+  if (!confirm(`${email} ko team se nikalna hai? Uska admin access foran band ho jayega.`)) return;
+  try {
+    await db.collection('team').doc(email).delete();
+    logAudit('team_member_removed', { email });
+    showToast('🗑️ Member remove ho gaya', false);
+    loadTeam();
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
 function showToast(msg, isError) {
+  // Firestore rules / push sender refused → show only "Denied"
+  if (isError && /insufficient permissions|permission[-_ ]denied|unauthorized|not_admin|forbidden/i.test(String(msg))) {
+    msg = 'Denied';
+  }
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.className = 'toast show' + (isError ? ' error' : '');
