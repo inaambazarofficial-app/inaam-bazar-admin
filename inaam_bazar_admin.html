@@ -4529,7 +4529,8 @@ async function removeTeamMember(email) {
 
 function showToast(msg, isError) {
   // Firestore rules / push sender refused → show only "Denied"
-  if (isError && /insufficient permissions|permission[-_ ]denied|unauthorized|not_admin|forbidden/i.test(String(msg))) {
+  // (team members only — the owner always sees the real error)
+  if (isError && !IS_OWNER && /insufficient permissions|permission[-_ ]denied|unauthorized|not_admin|forbidden/i.test(String(msg))) {
     msg = 'Denied';
   }
   const t = document.getElementById('toast');
