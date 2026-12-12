@@ -942,11 +942,12 @@ async function autoPush(name, ref, data) {
       if (!data.userId) return;
       const u = await db.collection('users').doc(data.userId).get();
       const token = await getFcmToken(data.userId, u.exists ? u.data() : null);
-      if (!token) return;
+      if (!token) { await markPushFailed(ref, 'no_token'); return; }
       payload = { token, title: data.title, body: data.body, type: data.type || 'general' };
     }
     const ok = await sendPush(payload);
     if (ok) await ref.update({ sent: true, sentAt: firebase.firestore.FieldValue.serverTimestamp() });
+    else await markPushFailed(ref, lastPushError);
   } catch (e) {
     console.error('autoPush error', e);
   }
@@ -3513,7 +3514,9 @@ function onNotifAudienceChange() {
 // ── Push sender (Cloudflare Worker) ──────────────────────────────────────────
 const PUSH_WORKER_URL = 'https://inaam-push.inaambazar.workers.dev';
 
+let lastPushError = ''; // why the last push failed (saved on the notification)
 async function sendPush(payload) {
+  lastPushError = '';
   try {
     const idToken = await auth.currentUser.getIdToken();
     const res = await fetch(PUSH_WORKER_URL + '/send', {
@@ -3527,15 +3530,31 @@ async function sendPush(payload) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
       console.error('Push failed', res.status, data);
+      lastPushError = String(data.error || res.status) + (data.detail ? ' — ' + data.detail : '');
       showToast('⚠️ Push nahi gayi: ' + (data.error || res.status) + (data.detail ? ' — ' + data.detail : ''), true);
       return false;
     }
     return true;
   } catch (e) {
     console.error('Push error', e);
+    lastPushError = String(e.message || e);
     showToast('⚠️ Push nahi gayi: ' + e.message, true);
     return false;
   }
+}
+
+// Save why a push could not be delivered, so the list can show it
+async function markPushFailed(ref, reason) {
+  try { await ref.update({ lastError: String(reason || 'unknown').slice(0, 200) }); } catch (e) {}
+}
+function pushFailReason(err) {
+  const e = String(err || '');
+  if (!e) return '';
+  if (e === 'no_token') return 'User ka push token nahi mila — user app mein login kare';
+  if (/UNREGISTERED|NOT_FOUND|INVALID_ARGUMENT|registration/i.test(e)) return 'User ka token purana hai — user app update karke dobara login kare';
+  if (/unauthorized|not_admin|401/i.test(e)) return 'Admin login dobara karein (Ctrl + Shift + R)';
+  if (/Failed to fetch|NetworkError/i.test(e)) return 'Internet / push sender tak nahi pohncha — dobara try karein';
+  return e;
 }
 
 async function sendCustomNotification() {
@@ -3545,6 +3564,7 @@ async function sendCustomNotification() {
   const type = document.getElementById('notifTap').value;
   if (!title || !body) { showToast('❌ Title aur message dono likho!', true); return; }
 
+  let delivered = true, failText = '';
   const base = {
     title, body, type, manualPush: true,
     sent: false,
@@ -3562,21 +3582,26 @@ async function sendCustomNotification() {
       const ref = await db.collection('notifications').add({ ...base, userId: uid });
       const fcmToken = await getFcmToken(uid, uDoc.data());
       if (!fcmToken) {
-        showToast('⚠️ Is user ka push token nahi mila — sirf save hua', true);
+        await markPushFailed(ref, 'no_token');
+        delivered = false; failText = pushFailReason('no_token');
       } else {
         const ok = await sendPush({ token: fcmToken, title, body, type });
         if (ok) await ref.update({ sent: true, sentAt: firebase.firestore.FieldValue.serverTimestamp() });
+        else { await markPushFailed(ref, lastPushError); delivered = false; failText = pushFailReason(lastPushError); }
       }
     } else {
       if (!confirm(`SAB users ko yeh notification bhejni hai?\n\n"${title}"\n${body}`)) return;
       const ref = await db.collection('broadcast_notifications').add({ ...base, topic: 'all_users' });
       const ok = await sendPush({ topic: 'all_users', title, body, type });
       if (ok) await ref.update({ sent: true, sentAt: firebase.firestore.FieldValue.serverTimestamp() });
+      else { await markPushFailed(ref, lastPushError); delivered = false; failText = pushFailReason(lastPushError); }
     }
     document.getElementById('notifTitle').value = '';
     document.getElementById('notifBody').value = '';
     document.getElementById('notifUid').value = '';
-    showToast('✅ Notification save ho gayi — neeche status dekhein', false);
+    // Show the real result (before: "save ho gayi" covered the warning)
+    if (delivered) showToast('✅ Notification bhej di gayi', false);
+    else showToast('⚠️ Push nahi gayi (app ke andar save hai): ' + failText, true);
     loadNotifHistory();
   } catch(e) { showToast('❌ Error: ' + e.message, true); }
 }
@@ -3753,7 +3778,7 @@ async function loadNotifHistory() {
             ${toHtml}
             <div class="entry-detail">🕒 ${when}</div>
           </div>
-          <span style="font-size:11px;font-weight:bold;white-space:nowrap;margin-left:8px;color:${sent ? '#27AE60' : '#F0A500'};">${sent ? '✅ Bheja gaya' : '⏳ Queue mein'}</span>
+          <span style="font-size:11px;font-weight:bold;white-space:nowrap;margin-left:8px;color:${sent ? '#27AE60' : '#F0A500'};text-align:right;">${sent ? '✅ Bheja gaya' : '⏳ Queue mein'}${!sent && it.lastError ? `<div style="font-weight:normal;color:#E67E22;white-space:normal;max-width:220px;margin-top:4px;">⚠️ ${escHtml(pushFailReason(it.lastError))}</div>` : ''}</span>
         </div>`;
     }).join('');
   } catch(e) {
@@ -3789,7 +3814,7 @@ async function loadNotifHistoryOld() {
             <div class="entry-detail">${escHtml(it.body || '')}</div>
             <div class="entry-detail" style="margin-top:4px;">${to} • ${when}</div>
           </div>
-          <span style="font-size:11px;font-weight:bold;white-space:nowrap;margin-left:8px;color:${sent ? '#27AE60' : '#F0A500'};">${sent ? '✅ Bheja gaya' : '⏳ Queue mein'}</span>
+          <span style="font-size:11px;font-weight:bold;white-space:nowrap;margin-left:8px;color:${sent ? '#27AE60' : '#F0A500'};text-align:right;">${sent ? '✅ Bheja gaya' : '⏳ Queue mein'}${!sent && it.lastError ? `<div style="font-weight:normal;color:#E67E22;white-space:normal;max-width:220px;margin-top:4px;">⚠️ ${escHtml(pushFailReason(it.lastError))}</div>` : ''}</span>
         </div>`;
     }).join('');
   } catch(e) {
