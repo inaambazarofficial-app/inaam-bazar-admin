@@ -548,6 +548,7 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
             <option value="game_toggled">🎮 Game Switch</option>
             <option value="draw_deleted">🗑️ Draw Delete</option>
             <option value="leaderboard_reset">🏆 Leaderboard Reset</option>
+            <option value="winner_hidden_unclaimed">🔁 Redraw (Unclaimed)</option>
             <option value="team_member_added">👥 Team Member Add</option>
             <option value="team_permission_changed">👥 Team Switch</option>
             <option value="team_member_removed">👥 Team Member Remove</option>
@@ -618,7 +619,7 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
 <div class="modal-overlay" id="addDrawModal">
   <div class="modal">
     <div class="modal-header">
-      <div class="modal-title">➕ New Draw Banao</div>
+      <div class="modal-title" id="addDrawTitle">➕ New Draw Banao</div>
       <button class="modal-close" onclick="closeModal('addDrawModal')">×</button>
     </div>
     <div class="form-group">
@@ -784,6 +785,7 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
       <select class="form-input" id="editStatus">
         <option value="active">Active</option>
         <option value="completed">Completed</option>
+        <option value="unclaimed">🙈 Unclaimed (redraw — users se chhupa)</option>
       </select>
     </div>
     <div class="form-group">
@@ -1592,6 +1594,7 @@ async function checkExpiredWins(preloadedDocs) {
           </div>
           <div class="draw-actions">
             <button class="btn btn-winner" data-id="${escHtml(doc.id)}" onclick="rerollExpiredWinner(this.dataset.id)">🔄 Naya Winner Chuno</button>
+            <button class="btn" style="background:rgba(52,152,219,0.2);color:#3498DB;border:1px solid rgba(52,152,219,0.4);" data-id="${escHtml(doc.id)}" onclick="startRedraw(this.dataset.id)">🔁 Redraw</button>
             <button class="btn btn-delete" data-id="${escHtml(doc.id)}" onclick="dismissExpiredWin(this.dataset.id)">🗑️ Dismiss (Hide)</button>
           </div>
         </div>`;
@@ -2244,7 +2247,7 @@ function renderDraws(draws) {
   let filtered = draws.filter(d => {
     const isPending = d.pendingCompletion === true;
     const isActive = d.status === 'active' && !isPending;
-    const isCompleted = d.status === 'completed';
+    const isCompleted = d.status === 'completed' || d.status === 'unclaimed'; // 🙈 unclaimed = finished too
     if (currentFilter === 'active' && !isActive) return false;
     if (currentFilter === 'pending' && !isPending) return false;
     if (currentFilter === 'completed' && !isCompleted) return false;
@@ -2268,7 +2271,7 @@ function renderDraws(draws) {
 
   const visible = filtered.slice(0, loadLimit);
   document.getElementById('drawsList').innerHTML = visible.map(draw => {
-    const isCompleted = draw.status === 'completed';
+    const isCompleted = draw.status === 'completed' || draw.status === 'unclaimed';
     // Completed draws render as compact rows unless expanded
     if (isCompleted && !expandedDraws.has(draw.id)) {
       return buildCompactRow(draw);
@@ -2294,7 +2297,7 @@ function buildCompactRow(draw) {
         <span style="font-size:20px;">${escHtml(draw.prizeEmoji || '🎁')}</span>
         <div style="min-width:0;">
           <div style="font-size:13px;font-weight:bold;color:white;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(draw.prizeName)}</div>
-          <div style="font-size:11px;color:#9E9E9E;">🏆 ${escHtml(draw.winnerName || '-')} • ${dateStr}</div>
+          <div style="font-size:11px;color:#9E9E9E;">${draw.status === 'unclaimed' ? '🙈 Unclaimed: ' + escHtml((draw.unclaimedWinner || {}).name || '-') + ' (redraw kiya)' : '🏆 ' + escHtml(draw.winnerName || '-')} • ${dateStr}</div>
         </div>
       </div>
       <span style="font-size:11px;color:#9E9E9E;flex-shrink:0;">▼ Details</span>
@@ -2304,7 +2307,8 @@ function buildCompactRow(draw) {
 function buildDrawCard(draw, showCollapse) {
   const isActive = draw.status === 'active';
   const isCompleted = draw.status === 'completed';
-  const isPending = draw.pendingCompletion === true;
+  const isUnclaimed = draw.status === 'unclaimed';
+  const isPending = draw.pendingCompletion === true && !isUnclaimed;
   const dateStr = draw.drawDate ? new Date(draw.drawDate.seconds * 1000).toLocaleString('en-PK') : 'Target based';
   const isPassed = draw.drawDate && new Date(draw.drawDate.seconds * 1000) < new Date();
   const dateClass = isPassed && isActive && !isPending ? 'date-passed' : 'date-ok';
@@ -2316,6 +2320,14 @@ function buildDrawCard(draw, showCollapse) {
       <div class="winner-name">${escHtml(draw.winnerName)}</div>
       <div class="winner-detail">${escHtml(draw.winnerEmail || '')}</div>
       ${draw.winnerId ? `<button class="btn btn-entries" style="margin-top:8px;" data-uid="${escHtml(draw.winnerId)}" onclick="switchTab('users'); openUserInLookup(this.dataset.uid)">🔎 Winner Ki Poori Info</button>` : ''}
+    </div>` : '';
+  const uw = draw.unclaimedWinner || {};
+  const unclaimedBox = isUnclaimed ? `
+    <div class="winner-box" style="background:rgba(149,165,166,0.1);border-color:rgba(149,165,166,0.4);">
+      <div class="winner-box-title" style="color:#95A5A6;">🙈 UNCLAIMED — Redraw kiya (users se chhupa hua)</div>
+      <div class="winner-name">${escHtml(uw.name || '-')}</div>
+      <div class="winner-detail">${escHtml(uw.email || '')}</div>
+      ${uw.id ? `<button class="btn btn-entries" style="margin-top:8px;" data-uid="${escHtml(uw.id)}" onclick="switchTab('users'); openUserInLookup(this.dataset.uid)">🔎 Us Winner Ki Info</button>` : ''}
     </div>` : '';
 
   return `
@@ -2329,7 +2341,7 @@ function buildDrawCard(draw, showCollapse) {
           <div class="${dateClass}">${dateNote}</div>
         </div>
         <span class="status-badge ${isActive ? 'status-active' : 'status-completed'}">
-          ${isPending ? '⏳ Pending' : isActive ? '🟢 Active' : '✅ Completed'}
+          ${isUnclaimed ? '🙈 Unclaimed' : isPending ? '⏳ Pending' : isActive ? '🟢 Active' : '✅ Completed'}
         </span>
       </div>
       <div class="draw-stats">
@@ -2337,7 +2349,7 @@ function buildDrawCard(draw, showCollapse) {
         <div class="draw-stat"><div class="draw-stat-num">${escHtml(draw.ticketCost || 15)}</div><div class="draw-stat-label">1st Cost</div></div>
         <div class="draw-stat"><div class="draw-stat-num">${draw.isTargetBased ? escHtml(draw.targetPlayers) : 'Date'}</div><div class="draw-stat-label">${draw.isTargetBased ? 'Target' : 'Based'}</div></div>
       </div>
-      ${winnerBox}
+      ${winnerBox}${unclaimedBox}
       <div class="draw-actions">
         <button class="btn btn-entries" onclick="viewEntries('${draw.id}')">👥 Entries</button>
         <button class="btn" style="background:rgba(52,152,219,0.2);color:#3498DB;border:1px solid rgba(52,152,219,0.4);" onclick="showEditDrawModal('${draw.id}')">✏️ Edit</button>
@@ -2820,7 +2832,13 @@ async function pickPrizePhoto(p) {
 }
 
 // ── Add Draw ──────────────────────────────────────────────────────────────────
-function showAddDrawModal() {
+function showAddDrawModal(fromRedraw) {
+  if (fromRedraw !== true && redrawFromId) {
+    // A redraw was opened and cancelled earlier → start clean
+    redrawFromId = null; redrawHidden = false;
+    resetNewDrawForm();
+  }
+  document.getElementById('addDrawTitle').textContent = redrawFromId ? '🔁 Redraw — naya draw (purana winner hide hoga)' : '➕ New Draw Banao';
   document.getElementById('addDrawModal').classList.add('show');
   renderIconGrid('new');
   renderPhoto('new');
@@ -2851,6 +2869,93 @@ function cleanValueMax(value, rawMax) {
 function valueText(draw) {
   const v = draw.prizeValue || 0, m = draw.prizeValueMax || 0;
   return m > v ? `${v.toLocaleString()} – ${m.toLocaleString()}` : v.toLocaleString();
+}
+
+// ── 🔁 Redraw (expired unclaimed win) ───────────────────────────────────────
+// Opens "New Draw" filled with the old draw. Only when you press Save:
+// 1) the old winner is hidden (one batch: draw → status 'unclaimed' with the
+//    winner kept in unclaimedWinner, winners entry → archive, wins −1),
+// 2) a brand-new draw with fresh entries is created.
+// Cancel = nothing changes.
+let redrawFromId = null;
+let redrawHidden = false;
+
+function resetNewDrawForm() {
+  ['newPrizeName', 'newPrizeDesc', 'newPrizeValue', 'newPrizeValueMax', 'newDrawDate', 'newTargetPlayers']
+    .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  document.getElementById('newEmoji').value = '🎁';
+  document.getElementById('newTicketCost').value = 15;
+  document.getElementById('newTicketCost2').value = 25;
+  document.getElementById('newTicketCost3').value = 40;
+  document.getElementById('newTicketCost4').value = 60;
+  document.getElementById('newDrawType').value = 'date';
+  document.getElementById('newIsTest').checked = false;
+  toggleDrawType();
+  setPrizePic('new', '', '');
+}
+
+async function startRedraw(drawId) {
+  try {
+    const snap = await db.collection('draws').doc(drawId).get();
+    const d = snap.data();
+    if (!d || !d.winnerId) { showToast('❌ Is draw ka winner nahi mila — page refresh karein', true); return; }
+    redrawFromId = drawId;
+    redrawHidden = false;
+    document.getElementById('newPrizeName').value = d.prizeName || '';
+    document.getElementById('newEmoji').value = d.prizeEmoji || '🎁';
+    document.getElementById('newPrizeDesc').value = d.prizeDescription || '';
+    document.getElementById('newPrizeValue').value = d.prizeValue || '';
+    document.getElementById('newPrizeValueMax').value = d.prizeValueMax || '';
+    document.getElementById('newTicketCost').value = d.ticketCost || 15;
+    document.getElementById('newTicketCost2').value = d.ticketCost2 || 25;
+    document.getElementById('newTicketCost3').value = d.ticketCost3 || 40;
+    document.getElementById('newTicketCost4').value = d.ticketCost4 || 60;
+    document.getElementById('newDrawType').value = d.isTargetBased ? 'target' : 'date';
+    document.getElementById('newTargetPlayers').value = d.isTargetBased ? (d.targetPlayers || '') : '';
+    document.getElementById('newDrawDate').value = ''; // new date (filled with the next hour, change it)
+    document.getElementById('newIsTest').checked = d.isTest === true;
+    toggleDrawType();
+    setPrizePic('new', d.prizeIcon || '', d.prizeImageUrl || '');
+    showAddDrawModal(true);
+    showToast('🔁 Nayi date daalein, phir "Draw Banao ✅" dabayein — tab purana winner hide hoga', false);
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+async function hideUnclaimedWinner(drawId) {
+  const FV = firebase.firestore.FieldValue;
+  const ref = db.collection('draws').doc(drawId);
+  const d = (await ref.get()).data();
+  if (!d || !d.winnerId) throw new Error('Purane draw ka winner nahi mila');
+  const winnersSnap = await db.collection('winners').where('drawId', '==', drawId).get();
+  const userSnap = await db.collection('users').doc(d.winnerId).get();
+  const batch = db.batch();
+  winnersSnap.docs.forEach(w => {
+    batch.set(db.collection('archived_winners').doc(), {
+      ...w.data(),
+      drawId, prizeName: d.prizeName || '', winnerName: d.winnerName || '',
+      archivedReason: 'unclaimed_redraw',
+      archivedAt: FV.serverTimestamp(),
+    });
+    batch.delete(w.ref);
+  });
+  batch.update(ref, {
+    status: 'unclaimed',
+    unclaimedWinner: {
+      id: d.winnerId, name: d.winnerName || '', city: d.winnerCity || '',
+      email: d.winnerEmail || '', claimDeadline: d.winnerClaimDeadline || null,
+      hiddenAt: FV.serverTimestamp(),
+    },
+    winnerId: FV.delete(), winnerName: FV.delete(),
+    winnerCity: FV.delete(), winnerEmail: FV.delete(),
+    claimSubmitted: true, pendingCompletion: false,
+  });
+  if (userSnap.exists && (userSnap.data().totalWins || 0) > 0) {
+    batch.update(userSnap.ref, { totalWins: FV.increment(-1) }); // didn't get the prize
+  }
+  await batch.commit(); // all or nothing
+  logAudit('winner_hidden_unclaimed', {
+    drawId, prizeName: d.prizeName || '', winnerId: d.winnerId, winnerName: d.winnerName || '',
+  });
 }
 
 async function createDraw() {
@@ -2886,11 +2991,26 @@ async function createDraw() {
     data.targetPlayers = 0;
   }
   try {
+    const wasRedraw = !!redrawFromId;
+    if (redrawFromId && !redrawHidden) {
+      try {
+        await hideUnclaimedWinner(redrawFromId);
+        redrawHidden = true; // if creating fails below, Save again only creates
+      } catch (e) {
+        showToast('❌ Purana winner hide nahi hua, kuch nahi badla: ' + e.message, true);
+        return;
+      }
+    }
     await db.collection('draws').add(data);
     bumpDrawsSignal();
     closeModal('addDrawModal');
     setPrizePic('new', '', '');
-    showToast('✅ Naya draw ban gaya!', false);
+    if (wasRedraw) {
+      redrawFromId = null; redrawHidden = false;
+      resetNewDrawForm();
+      checkExpiredWins();
+    }
+    showToast(wasRedraw ? '✅ Redraw ho gaya — naya draw active, purana winner hide' : '✅ Naya draw ban gaya!', false);
     document.getElementById('newIsTest').checked = false;
     if (!isTest) await db.collection('broadcast_notifications').add({
       title: '🎉 Naya Draw Available!',
@@ -3623,6 +3743,7 @@ const AUDIT_LABELS = {
   leaderboard_reset: '🏆 Leaderboard Reset',
   phone_unlocked: '🔓 Phone Unlock',
   min_build_changed: '⬆️ Minimum Build',
+  winner_hidden_unclaimed: '🔁 Redraw (Unclaimed Winner Hide)',
   team_member_added: '👥 Team Member Add',
   team_permission_changed: '👥 Team Switch',
   team_member_removed: '👥 Team Member Remove',
