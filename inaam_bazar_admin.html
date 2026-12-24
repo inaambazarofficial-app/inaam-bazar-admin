@@ -388,6 +388,18 @@
         </div>
       </div>
 
+      <div style="background:#16213E;border:1px solid rgba(39,174,96,0.4);border-radius:12px;padding:16px;margin-bottom:24px;">
+        <div style="font-size:15px;font-weight:bold;color:#27AE60;margin-bottom:6px;">🖼️ Home Pictures + Ads</div>
+        <div style="font-size:12px;color:#9E9E9E;margin-bottom:12px;">Home carousel mein draw ke baad dikhte hain (app build 15 se). Photo square rakhein, 1080 × 1080.</div>
+        <div id="homeAdSwitches"><div class="loading">Loading...</div></div>
+        <div id="homeBannersList" style="margin-top:12px;"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px;">
+          <input type="file" id="homeBannerFile" accept="image/*" class="form-input" style="flex:1;min-width:200px;">
+          <input class="form-input" id="homeBannerLink" placeholder="Link (optional) https://..." style="flex:1;min-width:200px;">
+          <button class="btn" id="homeBannerAddBtn" style="background:#27AE60;color:white;" onclick="addHomeBanner()">➕ Picture Add</button>
+        </div>
+      </div>
+
       <div style="background:#16213E;border:1px solid rgba(52,152,219,0.4);border-radius:12px;padding:16px;margin-bottom:24px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;cursor:pointer;" onclick="toggleQuizPanel()">
           <span style="font-size:15px;font-weight:bold;color:#3498DB;">🧠 Quiz Questions</span>
@@ -2787,11 +2799,11 @@ function removePrizePhoto(p) {
 }
 // Shrinks the photo in the browser (max 800px) before uploading.
 // PNG stays PNG (keeps the transparent background), others become JPG.
-function shrinkImage(file) {
+function shrinkImage(file, maxSide = 800) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const scale = Math.min(1, 800 / Math.max(img.width, img.height));
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
       const c = document.createElement('canvas');
       c.width = Math.round(img.width * scale);
       c.height = Math.round(img.height * scale);
@@ -3747,6 +3759,8 @@ const AUDIT_LABELS = {
   team_member_added: '👥 Team Member Add',
   team_permission_changed: '👥 Team Switch',
   team_member_removed: '👥 Team Member Remove',
+  home_picture_changed: '🖼️ Home Picture',
+  ad_switch_changed: '📢 Ad Switch',
 };
 let auditCache = [];
 
@@ -4292,8 +4306,12 @@ async function loadAppControls() {
       minBuild: Number(data.minBuild) || 0,
       testers: Array.isArray(data.testers) ? data.testers : [],
       testerLabels: data.testerLabels || {},
+      homeBanners: Array.isArray(data.homeBanners) ? data.homeBanners : [],
+      homeGoogleAds: data.homeGoogleAds !== false,
+      appOpenAds: data.appOpenAds !== false,
     };
     renderAppControls();
+    renderHomeBanners();
     renderTesters();
   } catch(e) {
     document.getElementById('gameControlsList').innerHTML = '<div class="loading">Error: ' + e.message + '</div>';
@@ -4382,6 +4400,116 @@ async function toggleGame(key) {
     showToast(enabled ? `🔴 ${game.label} disabled` : `🟢 ${game.label} active`, false);
     loadAppControls();
   } catch(e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+
+// ── 🖼️ Home pictures (own / sponsor) + Google ad switches ──────────────────
+// Saved in config/app_controls — the app already listens to that document,
+// so this costs no extra Firestore reads. Only pictures with on:true show.
+const HOME_BANNER_MAX = 5;
+
+function renderHomeBanners() {
+  const sw = (key, label, on) => `
+    <div class="entry-item">
+      <div class="entry-user">${label}</div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span style="font-size:12px;font-weight:bold;color:${on ? '#27AE60' : '#E74C3C'};">${on ? '🟢 ON' : '🔴 OFF'}</span>
+        <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="toggleAdSwitch('${key}')">${on ? 'Turn OFF' : 'Turn ON'}</button>
+      </div>
+    </div>`;
+  document.getElementById('homeAdSwitches').innerHTML =
+    sw('homeGoogleAds', '📢 Google ad (Home carousel)', appControlsCache.homeGoogleAds !== false) +
+    sw('appOpenAds', '🚀 Google ad (app khulte waqt)', appControlsCache.appOpenAds !== false);
+
+  const list = appControlsCache.homeBanners || [];
+  document.getElementById('homeBannersList').innerHTML = !list.length
+    ? '<div style="font-size:12px;color:#9E9E9E;">Abhi koi apni / sponsor picture nahi.</div>'
+    : list.map((b, i) => `
+      <div class="entry-item">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <img src="${escHtml(b.imageUrl)}" alt="" style="width:56px;height:56px;object-fit:contain;background:white;border-radius:8px;">
+          <div style="font-size:12px;color:#9E9E9E;word-break:break-all;">${b.link ? escHtml(b.link) : 'Link nahi'}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="toggleHomeBanner(${i})">${b.on ? '🟢 ON' : '🔴 OFF'}</button>
+          <button class="btn" style="padding:6px 12px;font-size:12px;color:#E74C3C;" onclick="deleteHomeBanner(${i})">🗑️</button>
+        </div>
+      </div>`).join('');
+}
+
+// Changes the newest saved list (not the one on this page, which can be old)
+async function changeHomeBanners(change, imageUrl, audit) {
+  const ref = db.collection('config').doc('app_controls');
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const now = snap.exists && Array.isArray(snap.data().homeBanners) ? snap.data().homeBanners : [];
+    tx.set(ref, { homeBanners: change(now), updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
+  });
+  logAudit('home_picture_changed', { change: audit, imageUrl });
+  loadAppControls();
+}
+
+async function addHomeBanner() {
+  const fileEl = document.getElementById('homeBannerFile');
+  const linkEl = document.getElementById('homeBannerLink');
+  const btn = document.getElementById('homeBannerAddBtn');
+  const file = fileEl.files[0];
+  const link = linkEl.value.trim();
+  if (!file || !file.type.startsWith('image/')) { showToast('❌ Pehle photo select karein', true); return; }
+  if (link && !link.startsWith('https://')) { showToast('❌ Link https:// se shuru hona chahiye', true); return; }
+  if ((appControlsCache.homeBanners || []).length >= HOME_BANNER_MAX) { showToast('❌ Zyada se zyada ' + HOME_BANNER_MAX + ' pictures', true); return; }
+  btn.disabled = true;
+  btn.textContent = 'Uploading...';
+  try {
+    const form = new FormData();
+    form.append('file', await shrinkImage(file, 1080));
+    form.append('upload_preset', CLOUDINARY_PRESET);
+    form.append('folder', 'home_pictures');
+    const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD}/image/upload`, { method: 'POST', body: form });
+    const body = await res.json();
+    if (!res.ok || !body.secure_url) throw new Error((body.error && body.error.message) || ('HTTP ' + res.status));
+    const imageUrl = body.secure_url.replace('/upload/', '/upload/q_auto/');
+    await changeHomeBanners(list => [...list, { imageUrl, link, on: true }], imageUrl, 'added');
+    fileEl.value = '';
+    linkEl.value = '';
+    showToast('✅ Picture Home par lag gayi', false);
+  } catch (e) {
+    showToast('❌ Picture add nahi hui: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '➕ Picture Add';
+  }
+}
+
+async function toggleHomeBanner(i) {
+  const b = (appControlsCache.homeBanners || [])[i];
+  if (!b) return;
+  try {
+    await changeHomeBanners(list => list.map(x => x.imageUrl === b.imageUrl ? { ...x, on: !b.on } : x), b.imageUrl, b.on ? 'off' : 'on');
+    showToast(b.on ? '🔴 Picture OFF' : '🟢 Picture ON', false);
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+async function deleteHomeBanner(i) {
+  const b = (appControlsCache.homeBanners || [])[i];
+  if (!b || !confirm('Yeh picture Home se hata dein?')) return;
+  try {
+    await changeHomeBanners(list => list.filter(x => x.imageUrl !== b.imageUrl), b.imageUrl, 'deleted');
+    showToast('🗑️ Picture hata di', false);
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
+}
+
+async function toggleAdSwitch(key) {
+  const on = appControlsCache[key] !== false;
+  try {
+    await db.collection('config').doc('app_controls').set({
+      [key]: !on,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+    logAudit('ad_switch_changed', { ad: key, enabled: !on });
+    showToast(on ? '🔴 Ad OFF' : '🟢 Ad ON', false);
+    loadAppControls();
+  } catch (e) { showToast('❌ Error: ' + e.message, true); }
 }
 
 // ── 📋 Copy draw ×N (same prize, several draws) ────────────────────────────
