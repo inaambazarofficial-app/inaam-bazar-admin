@@ -222,8 +222,16 @@
           <span id="suspiciousToggleIcon" style="font-size:12px;color:#9E9E9E;">▶</span>
         </div>
         <div id="suspiciousPanelBody" style="display:none;margin-top:10px;">
-          <div style="font-size:12px;color:#9E9E9E;margin-bottom:10px;">Top earners, referrers aur ad watchers ko check karta hai. Yeh sirf hints hain, ban karne se pehle khud check karo.</div>
-          <button class="btn" style="background:#E74C3C;color:white;" onclick="runSuspiciousScan()">🔍 Scan Karo</button>
+          <div style="font-size:12px;color:#9E9E9E;margin-bottom:10px;">Har user ke tickets app ki asli had se milata hai (ads, games, bonus, referrals). Sirf zyada tickets kamana ghalat nahi hai.<br>🔴 = app ki had se zyada • 🟡 = khud check karein. Ban karne se pehle history zaroor dekhein.</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select class="form-input" id="suspiciousDays" style="width:150px;padding:8px;">
+              <option value="0">Sirf aaj</option>
+              <option value="1" selected>Aaj + kal</option>
+              <option value="2">Pichle 3 din</option>
+              <option value="6">Pichle 7 din</option>
+            </select>
+            <button class="btn" style="background:#E74C3C;color:white;" onclick="runSuspiciousScan()">🔍 Scan Karo</button>
+          </div>
           <div id="suspiciousResults" style="margin-top:12px;"></div>
         </div>
       </div>
@@ -3555,12 +3563,155 @@ async function deleteDraw(drawId) {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 // ── User Lookup ──────────────────────────────────────────────────────────────
 // ── Suspicious Activity (read-only scan) ─────────────────────────────────────
-// Starting-point thresholds. Tune these once you see your real numbers.
-const SUS_WEEKLY_TICKETS = 300;      // tickets earned this week
-const SUS_NEW_ACCOUNT_DAYS = 3;      // "new account" = younger than this
-const SUS_NEW_ACCOUNT_TICKETS = 200; // ...and already holding this many tickets
-const SUS_REFERRALS = 5;             // total referrals
-const SUS_ADS_PER_DAY = 8;           // average ads watched per day of account age
+// Every ticket has a reason in tickets_log. For each Pakistan day we compare
+// what a user got with the most the app can really give.
+// ⚠️ Keep these numbers the same as the app (TicketService) and the rules.
+//    🔴 red    = more than the app allows (should not be possible)
+//    🟡 yellow = possible, but look at it yourself
+const SUS_GAMES = {
+  tbird:    { label: 'T-Bird',        starts: 't bird',        plays: 5, max: 50 },
+  rush:     { label: 'Ticket Rush',   starts: 'ticket rush',   plays: 3, max: 30 },
+  memory:   { label: 'Memory Match',  starts: 'memory match',  plays: 3, max: 8 },
+  catch:    { label: 'Basket Catch',  starts: 'basket catch',  plays: 3, max: 10 },
+  reaction: { label: 'Reaction Tap',  starts: 'reaction tap',  plays: 3, max: 5 },
+  quiz:     { label: 'Daily Quiz',    starts: 'daily quiz',    plays: 1, max: 5 },
+};
+const SUS_MAX_ADS = 5;
+const SUS_ADS_NORMAL = { one: 5, day: 13 };    // 2+2+2+2+5
+const SUS_ADS_FIRST_WEEK = { one: 7, day: 19 }; // 3+3+3+3+7
+const SUS_MAX_MULTIPLIER = 3;                  // biggest Happy Hour / 3x pass
+const SUS_ACHIEVEMENTS = {
+  'ad master': 20, 'networker': 30, 'game star': 25, 'loyal player': 30, 'draw regular': 15, 'winner': 10,
+  'ad legend': 50, 'streak master': 75, 'game grinder': 60, 'big spender': 80, 'super networker': 100,
+  'legendary winner': 150, 'ad king': 200, 'century streak': 300, 'draw veteran': 250,
+};
+const SUS_FAST_AD_SEC = 10;       // two ads closer than this: too fast for real ads
+const SUS_MANY_REFERRALS = 5;     // referral rewards in one day → check the invited accounts
+const SUS_LOG_LIMIT = 6000;       // safety: never read more history lines than this
+
+const DAY_MS = 86400000;
+const PK_OFFSET_MS = 5 * 3600000;
+function pkDayNo(ms) { return Math.floor((ms + PK_OFFSET_MS) / DAY_MS); }
+function pkDayText(day) {
+  return new Date(day * DAY_MS).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+}
+
+// One user, their history lines [{amount, reason, ms}] → [{level, text}].
+// No Firestore in here, so it can be tested on its own.
+function susCheckUser(u, logs, nowMs) {
+  const flags = [];
+  const red = (text) => flags.push({ level: 'red', text });
+  const yellow = (text) => flags.push({ level: 'yellow', text });
+  const createdMs = tsToMs(u.createdAt);
+
+  const days = {};
+  logs.forEach(l => { (days[pkDayNo(l.ms)] = days[pkDayNo(l.ms)] || []).push(l); });
+
+  Object.keys(days).map(Number).sort((a, b) => b - a).forEach(day => {
+    const d = pkDayText(day);
+    const groups = {};
+    days[day].forEach(l => {
+      if (l.amount <= 0) return;
+      const r = l.reason.toLowerCase();
+      const hh = r.match(/happy hour (\d+)x/);
+      const mult = hh ? Number(hh[1]) : 1;
+      const game = Object.keys(SUS_GAMES).find(k => r.startsWith(SUS_GAMES[k].starts));
+      const key = game ? 'game:' + game
+        : r.startsWith('ad watched') ? 'ad'
+        : r.startsWith('daily login bonus') ? 'bonus'
+        : r.startsWith('daily missions bonus') ? 'missions'
+        : r.startsWith('referral loyalty bonus') ? 'loyalty'
+        : r.startsWith('referral reward') ? 'referral'
+        : r.startsWith('achievement') ? 'achievement'
+        : r.startsWith('mystery box') ? 'box'
+        : r.startsWith('poll vote') ? 'poll'
+        : r.startsWith('welcome bonus') ? 'welcome'
+        : (r.startsWith('admin:') || r.startsWith('weekly leaderboard') || r.startsWith('winner proof')) ? 'admin'
+        : 'unknown';
+      (groups[key] = groups[key] || []).push({ ...l, r, mult, base: l.amount / Math.max(1, mult) });
+      if (mult > SUS_MAX_MULTIPLIER) red(`${d}: Happy Hour ${mult}x likha hai, app mein zyada se zyada ${SUS_MAX_MULTIPLIER}x hai`);
+    });
+
+    // A save just before midnight can be written just after it. One extra
+    // play/ad is only yellow when something was saved in the first 5 minutes.
+    const tooMany = (list, limit, text) => {
+      if (list.length <= limit) return;
+      const nearMidnight = list.some(l => (l.ms + PK_OFFSET_MS) % DAY_MS < 5 * 60000);
+      (list.length === limit + 1 && nearMidnight ? yellow : red)(text);
+    };
+    const sum = (list) => Math.round(list.reduce((t, l) => t + l.base, 0));
+    const big = (list) => Math.max(...list.map(l => l.base));
+    const hhNote = (list) => list.some(l => l.mult > 1) ? ' (Happy Hour nikaal kar)' : '';
+
+    const ads = groups.ad;
+    if (ads) {
+      // App: first 7 full days + the 8th day, compared at the moment of the ad
+      const fresh = createdMs !== null && ads.some(l => l.ms < createdMs + 8 * DAY_MS);
+      const cap = fresh ? SUS_ADS_FIRST_WEEK : SUS_ADS_NORMAL;
+      tooMany(ads, SUS_MAX_ADS, `${d}: ${ads.length} ads, had ${SUS_MAX_ADS} hai`);
+      if (sum(ads) > cap.day && ads.length <= SUS_MAX_ADS)
+        red(`${d}: ads se ${sum(ads)} tickets${hhNote(ads)}, had ${cap.day} hai`);
+      else if (big(ads) > cap.one)
+        red(`${d}: ek ad se ${big(ads)} tickets${hhNote(ads)}, had ${cap.one} hai`);
+      const t = ads.map(l => l.ms).sort((a, b) => a - b);
+      const fast = t.filter((x, i) => i > 0 && x - t[i - 1] < SUS_FAST_AD_SEC * 1000).length;
+      if (fast >= 2) yellow(`${d}: ${fast + 1} ads bohat jaldi jaldi (${SUS_FAST_AD_SEC} second se kam ka farq), shayad ad poora nahi dekha`);
+    }
+
+    Object.keys(SUS_GAMES).forEach(k => {
+      const list = groups['game:' + k];
+      if (!list) return;
+      const g = SUS_GAMES[k];
+      tooMany(list, g.plays, `${d}: ${g.label} ${list.length} dafa khela, had ${g.plays} hai`);
+      if (big(list) > g.max) red(`${d}: ${g.label} ki ek game se ${big(list)} tickets${hhNote(list)}, had ${g.max} hai`);
+    });
+
+    const once = (key, max, label) => {
+      const list = groups[key];
+      if (!list) return;
+      tooMany(list, 1, `${d}: ${label} ${list.length} dafa mila, had 1 hai`);
+      if (big(list) > max) red(`${d}: ${label} ${big(list)} tickets${hhNote(list)}, had ${max} hai`);
+    };
+    once('bonus', 13, 'Daily bonus');
+    once('missions', 20, 'Daily missions bonus');
+    once('welcome', 10, 'Welcome bonus');
+    once('loyalty', Math.max(1, u.totalReferrals || 0), 'Referral loyalty bonus');
+
+    if (groups.referral && big(groups.referral) > 15) red(`${d}: ek referral se ${big(groups.referral)} tickets, had 15 hai`);
+    if (groups.poll && big(groups.poll) > 1) red(`${d}: ek poll vote se ${big(groups.poll)} tickets, had 1 hai`);
+    if (groups.box && big(groups.box) > 100) red(`${d}: Gift Box se ${big(groups.box)} tickets, had 100 hai`);
+    if (groups.box && groups.box.length > 3) red(`${d}: ${groups.box.length} Gift Box, poori zindagi mein had 3 hai`);
+    if (groups.achievement) {
+      const seen = {};
+      groups.achievement.forEach(l => {
+        const name = l.r.replace(/^achievement\s*—\s*/, '').trim();
+        seen[name] = (seen[name] || 0) + 1;
+        const right = SUS_ACHIEVEMENTS[name];
+        if (right === undefined) yellow(`${d}: anjaan badge "${name.slice(0, 40)}" (+${l.amount})`);
+        else if (l.amount > right) red(`${d}: badge "${name}" se ${l.amount} tickets, had ${right} hai`);
+      });
+      Object.keys(seen).filter(n => seen[n] > 1).forEach(n => red(`${d}: badge "${n}" ${seen[n]} dafa liya, had 1 hai`));
+    }
+    if (groups.unknown) {
+      const total = groups.unknown.reduce((t, l) => t + l.amount, 0);
+      yellow(`${d}: ${total} tickets ki wajah samajh nahi aayi: "${groups.unknown[0].reason.slice(0, 50)}"`);
+    }
+  });
+
+  // The counters saved on the user himself
+  if ((u.tickets || 0) < 0) red(`Tickets minus mein hain: ${u.tickets}`);
+  if ((u.adsWatchedToday || 0) > SUS_MAX_ADS) red(`Ad counter ${u.adsWatchedToday} par hai, had ${SUS_MAX_ADS} hai`);
+  Object.keys(SUS_GAMES).forEach(k => {
+    const n = u[k + '_plays_today'] || 0;
+    if (n > SUS_GAMES[k].plays) red(`${SUS_GAMES[k].label} counter ${n} par hai, had ${SUS_GAMES[k].plays} hai`);
+  });
+  if (createdMs !== null) {
+    const accountDays = pkDayNo(nowMs) - pkDayNo(createdMs) + 1;
+    if ((u.totalAdsWatched || 0) > accountDays * SUS_MAX_ADS)
+      yellow(`Kul ${u.totalAdsWatched} ads, magar account sirf ${accountDays} din ka hai (had ${accountDays * SUS_MAX_ADS})`);
+  }
+  return flags;
+}
 
 let suspiciousPanelOpen = false;
 
@@ -3577,71 +3728,91 @@ function tsToMs(ts) {
   return null;
 }
 
+// Invited accounts that did only the 2 needed ads and nothing else look fake.
+// Returns a flag, or null when the referrals look normal.
+async function susCheckReferrals(uid) {
+  const snap = await db.collection('pending_referrals').where('referrerId', '==', uid).limit(30).get();
+  const paid = snap.docs.filter(d => d.data().referrerRewarded === true);
+  if (paid.length < SUS_MANY_REFERRALS) return null;
+  const friends = await Promise.all(paid.map(d => db.collection('users').doc(d.id).get().catch(() => null)));
+  const known = friends.filter(Boolean);
+  const dead = known.filter(f => !f.exists
+    || ((f.data().totalAdsWatched || 0) <= 2 && !(f.data().totalDrawsEntered > 0) && !(f.data().totalGamesPlayed > 0))).length;
+  if (dead < SUS_MANY_REFERRALS || dead / known.length < 0.6) return null;
+  return { level: 'yellow', text: `${known.length} mein se ${dead} invited accounts ne sirf 2 ads dekhe ya delete ho gaye, shayad nakli hain` };
+}
+
+let suspiciousScanning = false;
 async function runSuspiciousScan() {
+  if (suspiciousScanning) return;
+  suspiciousScanning = true;
   const box = document.getElementById('suspiciousResults');
+  const back = Number(document.getElementById('suspiciousDays').value) || 0;
   box.innerHTML = '<div class="loading" style="padding:16px;">Scan ho raha hai...</div>';
   try {
-    const top = (field, n) => db.collection('users').orderBy(field, 'desc').limit(n).get();
-    const snaps = await Promise.all([
-      top('weeklyTicketsEarned', 25),
-      top('tickets', 25),
-      top('totalReferrals', 25),
-      top('totalAdsWatched', 25),
-      top('createdAt', 50),
-    ]);
-    const users = {};
-    snaps.forEach(s => s.docs.forEach(d => { users[d.id] = { id: d.id, ...d.data() }; }));
-
     const now = Date.now();
-    const flagged = [];
-    Object.values(users).forEach(u => {
-      const flags = [];
-      const createdMs = tsToMs(u.createdAt);
-      const ageDays = createdMs ? (now - createdMs) / 86400000 : null;
-      const adsPerDay = ageDays !== null ? (u.totalAdsWatched || 0) / Math.max(ageDays, 1) : 0;
+    const startMs = (pkDayNo(now) - back) * DAY_MS - PK_OFFSET_MS; // 12 midnight PK
+    const snap = await db.collection('tickets_log')
+      .where('timestamp', '>=', firebase.firestore.Timestamp.fromMillis(startMs))
+      .orderBy('timestamp', 'desc').limit(SUS_LOG_LIMIT).get();
+    const cut = snap.size >= SUS_LOG_LIMIT;
 
-      if ((u.weeklyTicketsEarned || 0) >= SUS_WEEKLY_TICKETS)
-        flags.push(`Is hafte ${u.weeklyTicketsEarned} tickets kamaye`);
-      if (ageDays !== null && ageDays <= SUS_NEW_ACCOUNT_DAYS && (u.tickets || 0) >= SUS_NEW_ACCOUNT_TICKETS)
-        flags.push(`Naya account (${Math.max(1, Math.ceil(ageDays))} din) mein ${u.tickets} tickets`);
-      if ((u.totalReferrals || 0) >= SUS_REFERRALS)
-        flags.push(`${u.totalReferrals} referrals`);
-      if (adsPerDay > SUS_ADS_PER_DAY)
-        flags.push(`Roz ke ~${adsPerDay.toFixed(1)} ads`);
-
-      if (flags.length) flagged.push({ u, flags });
+    const byUser = {};
+    snap.docs.forEach(d => {
+      const l = d.data();
+      const ms = tsToMs(l.timestamp);
+      if (!l.userId || ms === null) return;
+      (byUser[l.userId] = byUser[l.userId] || []).push({ amount: Number(l.amount) || 0, reason: String(l.reason || ''), ms });
     });
 
-    flagged.sort((a, b) =>
-      b.flags.length - a.flags.length ||
-      (b.u.weeklyTicketsEarned || 0) - (a.u.weeklyTicketsEarned || 0));
-
-    const total = Object.keys(users).length;
+    const ids = Object.keys(byUser);
+    const docs = await Promise.all(ids.map(id => db.collection('users').doc(id).get()));
+    const flagged = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (!docs[i].exists) continue; // deleted account
+      const u = { id: ids[i], ...docs[i].data() };
+      const flags = susCheckUser(u, byUser[u.id], now);
+      const refs = byUser[u.id].filter(l => l.amount > 0 && l.reason.startsWith('Referral reward — dost')).length;
+      if (refs >= SUS_MANY_REFERRALS) {
+        const f = await susCheckReferrals(u.id);
+        if (f) flags.push(f);
+      }
+      if (flags.length) flagged.push({ u, flags, reds: flags.filter(f => f.level === 'red').length });
+    }
+    flagged.sort((a, b) => b.reds - a.reds || b.flags.length - a.flags.length);
     for (const f of flagged) f.u = await addPrivateInfo(f.u.id, f.u);
+
+    const info = `${ids.length} users aur ${snap.size} history lines check ki (~${snap.size + ids.length} Firestore reads)`
+      + (cut ? ' • ⚠️ History bohat zyada thi, sirf nayi lines check hui. Kam din select karein.' : '');
     if (flagged.length === 0) {
-      box.innerHTML = `<div class="loading" style="padding:16px;">✅ ${total} users check kiye, koi suspicious activity nahi mili.</div>`;
+      box.innerHTML = `<div class="loading" style="padding:16px;">✅ Koi had se zyada nahi gaya.<br><span style="font-size:12px;">${info}</span></div>`;
       return;
     }
 
     box.innerHTML =
-      `<div style="font-size:12px;color:#9E9E9E;margin-bottom:10px;">${total} users check kiye • ${flagged.length} flagged</div>` +
-      flagged.map(({ u, flags }) => `
-        <div class="draw-card" style="border-color:rgba(231,76,60,0.4);">
+      `<div style="font-size:12px;color:#9E9E9E;margin-bottom:10px;">${flagged.length} users flagged • ${info}</div>` +
+      flagged.map(({ u, flags, reds }) => {
+        const c = reds ? '231,76,60' : '240,165,0';
+        return `
+        <div class="draw-card" style="border-color:rgba(${c},0.5);">
           <div class="draw-card-header">
             <div class="draw-info">
               <div class="draw-name">${escHtml(u.name || 'User')} ${u.isBanned ? '🚫' : ''}</div>
               <div class="draw-desc">${escHtml(u.email || '-')}</div>
             </div>
-            <span class="status-badge" style="background:rgba(231,76,60,0.2);color:#E74C3C;border:1px solid rgba(231,76,60,0.4);">${flags.length} flag${flags.length > 1 ? 's' : ''}</span>
+            <span class="status-badge" style="background:rgba(${c},0.2);color:rgb(${c});border:1px solid rgba(${c},0.4);">${reds ? '🔴 Had se zyada' : '🟡 Check karein'}</span>
           </div>
           <div style="margin-bottom:10px;">
-            ${flags.map(f => `<div style="font-size:12px;color:#F0A500;margin-bottom:3px;">⚠️ ${escHtml(f)}</div>`).join('')}
+            ${flags.map(f => `<div style="font-size:12px;color:${f.level === 'red' ? '#E74C3C' : '#F0A500'};margin-bottom:3px;">${f.level === 'red' ? '🔴' : '🟡'} ${escHtml(f.text)}</div>`).join('')}
           </div>
           <div class="draw-desc" style="margin-bottom:10px;">Tickets: ${escHtml(u.tickets || 0)} • Is hafte: ${escHtml(u.weeklyTicketsEarned || 0)} • Referrals: ${escHtml(u.totalReferrals || 0)} • Ads: ${escHtml(u.totalAdsWatched || 0)}</div>
           <button class="btn btn-entries" onclick="openUserInLookup('${escHtml(u.id)}')">🔎 Lookup Mein Kholo</button>
-        </div>`).join('');
+        </div>`;
+      }).join('');
   } catch(e) {
-    box.innerHTML = '<div class="loading">Error: ' + e.message + '</div>';
+    box.innerHTML = '<div class="loading">Error: ' + escHtml(e.message) + '</div>';
+  } finally {
+    suspiciousScanning = false;
   }
 }
 
