@@ -552,7 +552,7 @@ Question2|OptA|OptB|OptC|OptD|0"></textarea>
           <button class="btn btn-confirm" onclick="addTeamMember()">➕ Add Member</button>
         </div>
         <div id="teamList"><div class="loading">Loading...</div></div>
-        <div style="font-size:11px;color:#9E9E9E;margin-top:12px;">Hamesha sirf owner: tickets badalna, ban, referral rescue, phone unlock, Settings (Happy Hour, game switches, testers, Minimum Build), leaderboard, aur yeh Team tab.</div>
+        <div style="font-size:11px;color:#9E9E9E;margin-top:12px;">Hamesha sirf owner: tickets badalna, ban, referral rescue, phone unlock, Home Pictures + Ads, Settings (Happy Hour, game switches, testers, Minimum Build), leaderboard, aur yeh Team tab.</div>
       </div>
     </div>
 
@@ -4656,6 +4656,7 @@ async function changeHomeBanners(change, imageUrl, audit) {
 }
 
 async function addHomeBanner() {
+  if (!IS_OWNER) { showToast('Denied', true); return; } // before any upload
   const fileEl = document.getElementById('homeBannerFile');
   const linkEl = document.getElementById('homeBannerLink');
   const btn = document.getElementById('homeBannerAddBtn');
