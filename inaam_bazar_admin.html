@@ -4098,6 +4098,23 @@ async function searchUsers() {
 
   userSearchCache = found;
   renderUserResults();
+
+  // Deleted account: the profile is gone, but its phone lock is still there.
+  // Show locks of this Gmail whose account no longer exists in the results.
+  if (term.includes('@')) {
+    try {
+      const mails = [...new Set([term, term.toLowerCase()])];
+      const snap = await db.collection('device_accounts').where('email', 'in', mails).limit(10).get();
+      const left = snap.docs.filter(d => !found[d.data().uid]);
+      // (a newer search may have started meanwhile)
+      if (!left.length || document.getElementById('userSearchInput').value.trim() !== term) return;
+      const locks = '<div class="draw-card"><div class="draw-name" style="margin-bottom:8px;">📱 Phone Lock (is Gmail ka account delete ho chuka hai)</div>'
+        + left.map(d => phoneLockRow(d, '')).join('') + '</div>';
+      const box2 = document.getElementById('userSearchResults');
+      if (Object.keys(found).length) box2.insertAdjacentHTML('beforeend', locks);
+      else box2.innerHTML = locks;
+    } catch (e) { showToast('❌ Phone lock check nahi hua: ' + e.message, true); }
+  }
 }
 
 function renderUserResults() {
